@@ -2,7 +2,7 @@
 <!-- format: 2 -->
 <!-- idw: 3 -->
 <!-- gid: 10 -->
-<!-- hash: c6abbbd129e490b04012e79afa39da1aa7ebd75a -->
+<!-- hash: 1a7639f215c102a992a963fc2730b42d782d6c44 -->
 
 ## todo
 
@@ -55,6 +55,10 @@
   > 並行 3 タスクを main へ統合: #115.1.37 VHDL 専用レクサー (2f41c95)、#115.1.36 Tcl 専用レクサー (654289c)、#115.1.38 Verilog 専用レクサー (4eca50c)。第三者レビュー指摘対応 (d2f905b): Verilog の `always @(*)` / `@ (*)` 感度リストを属性と誤認しない文脈判定、空 `(*)` 除外、属性内文字列の `*)` を考慮した閉じ判定、README の TokenKind/トークナイザ説明と docs の Verilog 数値差分を更新。cargo fmt/clippy clean、cargo test --workspace 853 passed、deny/audit clean、CI run 52741452147 全ジョブ success。残差: VHDL の fold・符号付き指数拡張、Tcl の fold・WORD IN QUOTE 非出力・subParen 行またぎ非保持・波括弧非複数行状態、Verilog の fold・プリプロセッサ追跡・keywords3〜5・小数/符号付き指数の1トークン化・STRING EOL/ATTRIBUTE の WordsStyle 欠如。
   > 2026-12-31〜2027-01-01: レクサー分割（mod.rs 37k行→mod.rs/code.rs/bash.rb等+langs/配下へ分割）、Makefile .RECIPEPREFIX/define 継続・COW/展開上限/循環検出、Tcl コメント内 \# 数値、Erlang 異常系、UDL 複数部キーワード・forcePureLC・未知子要素保持・Delimiters 入れ子/複合グループ/Numbers 状態機械・Numbers/Operators 未設定フォールバック修正、Windows CI テストジョブとプラグインビルド修正、クリップボード HTML/RTF metadata 等を main 0256043 以降へ統合。残差は docs/upstream-deviations.md を参照（主に言語別 fold は共通インデント方式の意図的差分、UDL の一部複合/残差、CFF/他言語細部）。
   > 2027-01-01〜02: 並行4タスクを main へ統合: #115.1.83 Pascal 専用レクサー（LexPascal 準拠、214145d）、#115.1.84 Haskell 専用レクサー（LexHaskell 準拠、aa9b70f）、#115.1.85 Caml 専用レクサー（LexCaml 準拠、ffbbcc9）、#115.1.86 CoffeeScript 専用レクサー（LexCoffeeScript 準拠、7f8938d）。第三者レビュー2回の指摘対応（c604c95, 428d3d3, 9273dd3）: Haskell 専用 HaskellPreprocessor で共有 Preprocessor の COMMENT LINE フォールバック回帰を解消、Pascal 複数行文字列終端直後の1文字スキップ、Caml SML whitespace escape 終端 \ を外側リテラルへ包含、Haskell FFI/ReservedOperator テスト、Caml 行末・継続テスト、Pascal 余剰引用符テスト、docs 更新。cargo fmt/clippy/deny/audit clean、workspace 1360 passed、CI run 53156872193 全6ジョブ success。残差は docs/upstream-deviations.md 参照。タスク #115.1 は継続中。
+- [ ] `      #123` ビルド/検証の最適化: 計測行列の実測と方針確定
+  > 目的: notepadpp-rs のビルド/検証コストを実測し、最適化方針を確定する。ユーザー判断（2026-01-02）により第一段は「計測のみ」（設定変更なし）。計測軸: ファイルシステム（9p /mnt/d vs native /）× incremental（ON/OFF）× 並列度（22 vs 8）。計測項目: cargo check -p npp-core（cold/warm）、cargo clippy --all-targets -D warnings（workspace, cold/warm）、cargo test --workspace。あわせて最大 RSS と os error 12 の発生を記録しメモリ不足仮説を検証。結果に基づき第1層（incremental off・並列度・opt-level 絞り込み・target 分離）と第2層（target dir の native FS 移設・sccache・target seed）の採否を決める。スクリプト: /tmp/opencode/opt-measure.sh、ログ: /tmp/opencode/opt-measure/matrix.log。
+  > 計測結果（2026-01-02、/tmp/opencode/opt-measure/matrix.log。スクリプト /tmp/opencode/opt-measure.sh。cpu=22 / MemTotal=15.6GB）: A (/mnt/d, incremental ON, jobs 22): check cold 101.0s / warm 15.5s / maxrss 575MB、clippy-ws cold 579.7s / warm 54.5s / 922MB、test-ws 950.2s (15.8分) / 3.62GB。 B (/mnt/d, OFF, 22): check cold 120.0s / warm 16.2s。 C (/mnt/d, OFF, 8): check cold 141.6s / warm 13.2s。 D (native /, OFF, 8): check cold 102.5s / warm 0.37s、clippy-ws cold 319.8s / warm 0.77s。 考察: (1) FS 差が最大の支配要因。warm check 15.5s→0.37s (約42倍)、warm clippy 54.5s→0.77s (約71倍)、cold clippy 579.7s→319.8s (約1.8倍)。(2) incremental OFF は cold check を約19%悪化させるが warm は同等でメモリを節約。(3) jobs 22→8 は cold check を約18%悪化させるが peak RSS を抑える。(4) 単独実行では os error 12 は 0 件。peak RSS は test-ws が最大 3.62GB、clippy 0.92GB、check 0.575GB → 複数 cargo の同時実行時のみ 15.6GB を圧迫する見込み。設定変更は未実施（計測のみ）。
+  > 計測完了（2027-01-02 19:48:35〜20:46:29、/tmp/opencode/opt-measure/matrix.log）。全 4 条件・全 17 実行が rc=0、os error 12 は 1 件も発生せず（mem_err=0）。 A (/mnt/d, incr ON, jobs 22): check cold 101.0s / warm 15.5s / maxrss 575MB、clippy-ws cold 579.7s / warm 54.5s / 922MB、test-ws 950.2s / 3.62GB。 B (/mnt/d, OFF, 22): check cold 120.0s / warm 16.2s / 546MB。 C (/mnt/d, OFF, 8): check cold 141.6s / warm 13.2s / 539MB。 D (native /, OFF, 8): check cold 102.5s / warm 0.37s、clippy-ws cold 319.8s / warm 0.77s、test-ws 1058.0s / 3.56GB。 確定した傾向: (1) FS の効果は「warm（差分なしの再実行）」に集中する。warm check 15.5s→0.37s (42倍)、warm clippy 54.5s→0.77s (71倍)。cold clippy も 579.7s→319.8s (1.8倍)。(2) cold のフルビルドは CPU 並列が支配的なため FS 差は小さい。test-ws は native+jobs8 の 1058s が 9p+jobs22 の 950s より遅く、jobs を落とすコストが FS の利得を上回る。(3) incremental OFF は cold check を約19%悪化（101.0s→120.0s）させ warm は同等。(4) jobs 22→8 は cold check を約18%悪化（120.0s→141.6s）。(5) peak RSS は test-ws が最大 3.5〜3.6GB、clippy 0.92GB、check 0.58GB。単独実行では枯渇しない。設定変更は未実施（ユーザー方針により計測のみ）。
 
 ## done
 
@@ -667,6 +671,14 @@
   > PDF CFF1 flex オペランド数検証のレビュー修正を main へ統合 commit: 2fd55a8
 - [x] `  #114.118` レビュー修正: Markdown TeX \`\text{}\` 内の正規化コマンド
   > Markdown TeX \text グループ内正規化仕様の文書化・回帰テストを main へ統合 commit: 68d7bb7
+- [x] `  #114.119` Pascal smart highlighting / Haskell オプションの Config・UI 配線
+  > Config フィールド・config.json/xml 往復・実行時オプション・設定 UI・起動/Apply 配線・テストを実装し main へ統合 commit: e7372b4 commit: cd498d6
+- [x] `  #114.120` VB/Fortran/Lua STRING EOL の上流整合監査
+  > 監査完了（2026-01-02）: VB/Fortran/Lua の STRING EOL は移植側の欠落ではない。同梱 stylers.model.xml は上流 PowerEditor/src/stylers.model.xml と sha256 一致（1b52cc9d...）で、上流表にも vb styleID 9 / fortran styleID 5 / lua styleID 12 の STRING EOL WordsStyle が無い。3 レクサーは TokenKind::StringEol を発行済み（vb.rs:134,191 / fortran.rs:282,379 / lua.rs:179,292、テスト済み）。上流 Notepad++ も SCI_STYLECLEARALL で未定義スタイルを GlobalStyles の Default Style（000000）へ落とすため、移植側の既定色フォールバック（editor_fg）と同一の見た目。専用 WordsStyle 追加は上流同一の同梱 XML 改変になるため追加しない。docs/upstream-deviations.md に上流由来である旨を明記。
+  > 上流整合を確認、専用 WordsStyle は追加せず docs に明記 commit: fe7bbba
+- [x] `  #114.121` リモート FTPS/TLS/TOFU の実装監査と残差更新
+  > 監査完了（2026-01-02）: FTPS 明示/暗黙 TLS・PROT P/C・パッシブ/アクティブ、証明書/ホスト名検証・カスタム CA・accept_invalid_certs・クライアント証明書認証、SFTP known_hosts・確認付き TOFU・@revoked・@cert-authority・ホスト証明書・ユーザー証明書は実装・テスト済み（cargo test -p npp-core remote:: 131 passed / remote_live.rs 8 passed 4 ignored）。上流リポジトリ（1c7b23e）に NppFTP ソースは非同梱。真の残差は外部制約（rustls(ring) の DSA/ECDSA P-521 非対応、CRL/OCSP 取得 API 無し）と実機待ち（#115.006: 実サーバー統合テスト・アクティブ NAT 越え・Windows Pageant 実機）のみ。docs/upstream-deviations.md のリモート節を更新。
+  > 実装済みを確認、残差を外部制約/実機待ちへ切り分けて docs 更新 commit: fe7bbba
 - [x] `#115.1.001` PHP 文字列・ヒアドキュメント内の変数補間を色分けする
   > 並行実装中: worktree /home/hirokikogarumai/.local/share/opencode/worktree/d0fc84/task-115-1-php-strings（ブランチ task-115-1-php-strings）。完了後レビューして main へ cherry-pick。
   > PHP のダブルクォート文字列・補間ヒアドキュメント内の変数補間を StringVariable/ComplexVariable として実装し、nowdoc・エスケープ・複数行・埋め込み/単体/Markdown フェンスをテスト。commit 4ede9f4、レビュー指摘を 5d1ea87 で反映。 commit: 4ede9f4
@@ -853,6 +865,10 @@
   > Caml 専用レクサー（LexCaml 準拠）を実装し main へ統合 commit: ffbbcc9
 - [x] `#115.1.086` CoffeeScript 専用レクサー（LexCoffeeScript 準拠）を実装する
   > CoffeeScript 専用レクサー（LexCoffeeScript 準拠）を実装し main へ統合 commit: 7f8938d
+- [x] `#115.1.087` Rust 専用レクサー（LexRust 準拠）
+  > 実装完了（2026-01-02、サブエージェント）: ブランチ task-115-1-87-rust-lexer の da5d0c8 に専用 LexRust 移植をコミット（未 push・未統合）。新規 langs/rust.rs（863 行）と tests/rust.rs（597 行、11 テスト）、LexerKind::Rust 追加、TokenKind 8 種と LexState 3 フィールド追加、CLike 側の rust_lifetime/rust_raw_string/rust_macro を削除。ネストブロックコメント、line/block doc コメント、数値サフィックス、キーワード 1〜7、通常/raw/byte/C 文字列、ライフタイム、マクロ、raw 識別子、シェバング、字句エラーを再現。検証: fmt/clippy clean、npp-core lexer:: 380 passed、workspace 1371 passed 4 ignored。意図的差分はシェバングを各行頭で認識・fold 未移植の 2 点。第三者レビューと main 統合は未実施。
+  > 第三者レビュー完了（2026-01-02、openrouter/deepseek/deepseek-v4.1-flash）: blocker 0 / major 1 / nit 4。レビュアーは worktree の rust.rs をリポジトリ外の最小シムに include! して約100入力を実行し、上流 LexRust.cxx と1対1で照合（上流主要分岐はすべて一致）。major は docs/upstream-deviations.md:762-766 が旧 CLike 実装の記述のまま（a!=b の「意図的差分」は削除済み実装の説明）。nit: N1 複数行 c"..." 継続行でエスケープを解釈せず状態が次行へ漏れる（実害あり）→ エスケープ解釈側（上流の初回フルレクス）へ統一して修正済み・回帰テスト追加、N2 raw "#" 数が u8 飽和（実害なし）、N3 識別子長の切詰めが char 単位（実害なし）、N4 未固定分岐（エスケープ系・非 ASCII byte 文字列・raw byte 早期終了の状態非持ち越し・raw byte/C 複数行再開・"#!" の行頭判定）→ テスト追加。未コミット・未検証。検証は計測マトリクス完了後に実行（cargo 同時実行で測定値が汚れるため）。
+  > 専用 LexRust 移植を main へ統合・push・CI success まで完了 commit: 1e47d4f commit: 6bf1bdd commit: b2444db
 - [x] `  #115.002` 持ち越し: SFTP / クラウド（Cloud Link）対応
   > SFTP 対応を実装（commits 6d5362f/8ee3d6b/79e6c0a 由来 + レビュー修正 493de57）。npp-core::remote に RemoteSession(FTP/SFTP) と SftpSession を追加し、russh 0.67.1（ring、最小フィーチャー）+ russh-sftp 4.0.0 + tokio(rt/time) を使用。パスワード認証、known_hosts 検証（未知・変更・読み取り不能は拒否、変更鍵に SHA256 fingerprint、ssh-rsa SHA1 除外）、一覧/移動/ダウンロード64MiB/アップロード一時ファイル+原子的rename/削除/mkdir/rmdir、パス検証（..・制御文字・\拒否、結合後長検証）、一覧100k逐次上限、接続全体60秒・操作30秒タイムアウト、UI の FTP/SFTP 切替・既定ポート21/22・既存プロファイルのカスタムポート/remote_dir保持、ダウンロードキャッシュ0700/0600・単一ファイル名検証・シンボリックリンク拒否。第三者レビューの重大1件・中9件・nitを修正。検証: cargo fmt/clippy clean、cargo test --workspace 576 passed、cargo deny check / cargo audit exit 0。残差: 鍵ファイル/ssh-agent認証、FTPS/TLS、TOFU、UIでの新規カスタムポート入力、実SFTPサーバー接続テスト。Cloud Linkは設定パスのみで同期未実装。
   > SFTP 対応を実装し第三者レビュー指摘を修正。russh/russh-sftp によるパスワード認証・known_hosts 検証・一覧/移動/DL/UL/削除/mkdir/rmdir、UI プロトコル切替、パストラバーサル対策、アップロード原子的置換、一覧逐次上限、タイムアウトを実装。cargo test --workspace 576 passed、fmt/clippy/deny/audit success、CI run 52289556486 全ジョブ success。 commit: b5c10cf commit: 201618d commit: c62fc1f commit: 493de57
@@ -885,4 +901,9 @@
   > 上流 `PowerEditor/installer/themes/*.xml` の22テーマを `crates/npp-core/assets/themes/` へ同梱し、Style Configurator から「Default」＋22テーマを選択・切り替えできるようにする。選択テーマを config.json に永続化し、Editor/印刷/Markdownプレビュー/埋め込み言語のスタイル解決に反映する。テーマ変更時はキャッシュ更新・全タブ再描画。THIRD-PARTY.md/NOTICE/docs/README も同期。既存のスタイル個別上書き（stylers.json）はテーマの上に適用する。
   > 上流テーマXML 22個の同梱と Style Configurator でのテーマ選択・切替対応を main へ統合 commit: 3826dc7
   > 第三者レビュー指摘の修正を main へ統合（d9cd965, 505e375）: 名前付き構文テーマの Default Style 背景/前景をエディター・Markdown プレビュー・印刷へ反映し、構文色の明度補正を実際の構文背景の輝度基準へ変更（暗色テーマ×ライトUI、明色テーマ×ダークUIのコントラスト確保）。テーマ切替時の保存失敗表示と選択行・色入力クリア、.gitattributes でテーマ XML の改行保持、style_theme が XML 往復で Default に戻る仕様明記、set_active_theme/StyleTable::active のテスト追加、THIRD-PARTY.md にテーマ個別ライセンスの注記を追加（DansLeRUsh-Dark の CC BY-NC-SA 3.0、DarkModeDefault/Zenburn の GPL-2.0 等）。
+
+## archived
+
+- [ ] `      #122` Port LexRust to a dedicated npp-core Rust lexer
+  > 重複のためアーカイブ: #115.001.087（Rust 専用レクサー、LexRust 準拠）が同一作業を追跡している（サブエージェントが起票した重複）。実装・検証・統合の進捗は #115.001.087 に集約する。
 
