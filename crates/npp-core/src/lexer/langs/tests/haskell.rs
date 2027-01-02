@@ -1,7 +1,15 @@
 use super::*;
 
+/// Serialize Haskell tests that read the process-wide `haskell_*` options so
+/// they cannot observe another test's setting.
+fn haskell_test_lock() -> std::sync::MutexGuard<'static, ()> {
+    static HASKELL_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    HASKELL_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 #[test]
 fn haskell_kind_and_basic_tokens() {
+    let _lock = haskell_test_lock();
     let haskell = lexer("haskell");
     assert_eq!(
         lexer_kind(Language::from_name("haskell")),
@@ -19,6 +27,7 @@ fn haskell_kind_and_basic_tokens() {
 
 #[test]
 fn haskell_comments_and_nested_blocks() {
+    let _lock = haskell_test_lock();
     let haskell = lexer("haskell");
     assert_eq!(
         tokens_of(&haskell, "-- note"),
@@ -90,6 +99,7 @@ fn haskell_comments_and_nested_blocks() {
 
 #[test]
 fn haskell_pragmas() {
+    let _lock = haskell_test_lock();
     let haskell = lexer("haskell");
     assert_eq!(
         tokens_of(&haskell, "{-# LANGUAGE OverloadedStrings #-}"),
@@ -151,6 +161,7 @@ fn haskell_pragmas() {
 
 #[test]
 fn haskell_strings_characters_and_continuations() {
+    let _lock = haskell_test_lock();
     let haskell = lexer("haskell");
     for line in [r#""hello""#, r#""a\"b""#, r##""x"#"##] {
         assert_eq!(
@@ -219,6 +230,7 @@ fn haskell_strings_characters_and_continuations() {
 
 #[test]
 fn haskell_numbers() {
+    let _lock = haskell_test_lock();
     let haskell = lexer("haskell");
     for line in [
         "42", "0", "12345", "0x1F", "0Xff", "0o755", "0O10", "0b101", "0B11", "3.14", "1.0e-3",
@@ -253,6 +265,7 @@ fn haskell_numbers() {
 
 #[test]
 fn haskell_keywords_identifiers_and_operators() {
+    let _lock = haskell_test_lock();
     let haskell = lexer("haskell");
     assert_eq!(
         tokens_of(
@@ -307,6 +320,7 @@ fn haskell_keywords_identifiers_and_operators() {
 
 #[test]
 fn haskell_module_import_and_context_styles() {
+    let _lock = haskell_test_lock();
     let haskell = lexer("haskell");
     assert_eq!(
         tokens_of(&haskell, "module Main where"),
@@ -356,6 +370,7 @@ fn haskell_module_import_and_context_styles() {
 
 #[test]
 fn haskell_cpp_preprocessor_lines() {
+    let _lock = haskell_test_lock();
     let haskell = lexer("haskell");
     assert_eq!(
         tokens_of(&haskell, "#define FOO 1"),
@@ -396,6 +411,7 @@ fn haskell_cpp_preprocessor_lines() {
 
 #[test]
 fn haskell_state_resets_for_embedded_markup() {
+    let _lock = haskell_test_lock();
     let mut state = LexState {
         haskell_state: HaskellLineState {
             nest_level: 2,
@@ -415,6 +431,7 @@ fn haskell_state_resets_for_embedded_markup() {
 
 #[test]
 fn haskell_ffi_and_reserved_operator_word_lists() {
+    let _lock = haskell_test_lock();
     let mut ffi = lexer("haskell");
     ffi.keywords2.insert("ccall".to_string());
     assert_eq!(
@@ -439,6 +456,7 @@ fn haskell_ffi_and_reserved_operator_word_lists() {
 
 #[test]
 fn haskell_styles_resolve() {
+    let _lock = haskell_test_lock();
     let table = crate::style::StyleTable::embedded();
     let haskell = table.lexer("haskell").expect("haskell styles");
     for (kind, name, color) in [
@@ -467,4 +485,146 @@ fn haskell_styles_resolve() {
         assert_eq!(resolved.name, name, "{kind:?}");
         assert_eq!(resolved.fg_color, Some(color), "{kind:?}");
     }
+}
+
+#[test]
+fn haskell_allow_hash_option_controls_magic_hash() {
+    let _lock = haskell_test_lock();
+    let mut haskell = lexer("haskell");
+    assert_eq!(
+        tokens_of(&haskell, "x# 42##"),
+        vec![
+            (TokenKind::Identifier, "x#".to_string()),
+            (TokenKind::Number, "42##".to_string()),
+        ]
+    );
+    haskell.haskell_allow_hash = false;
+    assert_eq!(
+        tokens_of(&haskell, "x# 42##"),
+        vec![
+            (TokenKind::Identifier, "x".to_string()),
+            (TokenKind::Operator, "#".to_string()),
+            (TokenKind::Number, "42".to_string()),
+            (TokenKind::Operator, "##".to_string()),
+        ]
+    );
+}
+
+#[test]
+fn haskell_allow_quotes_option_controls_quotations() {
+    let _lock = haskell_test_lock();
+    let mut haskell = lexer("haskell");
+    assert_eq!(
+        tokens_of(&haskell, "'foo"),
+        vec![(TokenKind::Identifier, "'foo".to_string())]
+    );
+    haskell.haskell_allow_quotes = false;
+    assert_eq!(
+        tokens_of(&haskell, "'foo"),
+        vec![(TokenKind::StringEol, "'foo".to_string())]
+    );
+}
+
+#[test]
+fn haskell_allow_questionmark_option_controls_implicit_params() {
+    let _lock = haskell_test_lock();
+    let mut haskell = lexer("haskell");
+    assert_eq!(
+        tokens_of(&haskell, "?x"),
+        vec![
+            (TokenKind::Operator, "?".to_string()),
+            (TokenKind::Identifier, "x".to_string()),
+        ]
+    );
+    haskell.haskell_allow_questionmark = true;
+    assert_eq!(
+        tokens_of(&haskell, "?x"),
+        vec![(TokenKind::Identifier, "?x".to_string())]
+    );
+    // An uppercase word after `?` is not an implicit parameter.
+    assert_eq!(
+        tokens_of(&haskell, "?X"),
+        vec![
+            (TokenKind::Operator, "?".to_string()),
+            (TokenKind::Capital, "X".to_string()),
+        ]
+    );
+}
+
+#[test]
+fn haskell_highlight_safe_option_controls_import_safe() {
+    let _lock = haskell_test_lock();
+    let mut haskell = lexer("haskell");
+    assert_eq!(
+        tokens_of(&haskell, "import safe Data.List"),
+        vec![
+            (TokenKind::Keyword, "import".to_string()),
+            (TokenKind::Keyword, "safe".to_string()),
+            (TokenKind::ModuleName, "Data.List".to_string()),
+        ]
+    );
+    haskell.haskell_highlight_safe = false;
+    assert_eq!(
+        tokens_of(&haskell, "import safe Data.List"),
+        vec![
+            (TokenKind::Keyword, "import".to_string()),
+            (TokenKind::Identifier, "safe".to_string()),
+            (TokenKind::Capital, "Data.List".to_string()),
+        ]
+    );
+}
+
+#[test]
+fn haskell_cpp_option_controls_preprocessor_lines() {
+    let _lock = haskell_test_lock();
+    let mut haskell = lexer("haskell");
+    assert_eq!(
+        tokens_of(&haskell, "#define FOO 1"),
+        vec![(TokenKind::HaskellPreprocessor, "#define FOO 1".to_string())]
+    );
+    haskell.haskell_cpp = false;
+    assert_eq!(
+        tokens_of(&haskell, "#define FOO 1"),
+        vec![
+            (TokenKind::Operator, "#".to_string()),
+            (TokenKind::Identifier, "define".to_string()),
+            (TokenKind::Capital, "FOO".to_string()),
+            (TokenKind::Number, "1".to_string()),
+        ]
+    );
+}
+
+#[test]
+fn haskell_option_setters_configure_new_lexers() {
+    let _lock = haskell_test_lock();
+
+    set_haskell_allow_hash(false);
+    let off = lexer("haskell");
+    set_haskell_allow_hash(true);
+    assert!(!off.haskell_allow_hash);
+    assert!(lexer("haskell").haskell_allow_hash);
+
+    set_haskell_allow_quotes(false);
+    let off = lexer("haskell");
+    set_haskell_allow_quotes(true);
+    assert!(!off.haskell_allow_quotes);
+    assert!(lexer("haskell").haskell_allow_quotes);
+
+    set_haskell_allow_questionmark(true);
+    let on = lexer("haskell");
+    set_haskell_allow_questionmark(false);
+    assert!(on.haskell_allow_questionmark);
+    assert!(!lexer("haskell").haskell_allow_questionmark);
+
+    set_haskell_highlight_safe(false);
+    let off = lexer("haskell");
+    set_haskell_highlight_safe(true);
+    assert!(!off.haskell_highlight_safe);
+    assert!(lexer("haskell").haskell_highlight_safe);
+
+    set_haskell_cpp(false);
+    let off = lexer("haskell");
+    set_haskell_cpp(true);
+    assert!(!off.haskell_cpp);
+    assert!(lexer("haskell").haskell_cpp);
 }

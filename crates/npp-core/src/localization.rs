@@ -567,6 +567,30 @@ impl Localization {
                 "Allow VB strings to continue over line ends",
             ),
             (
+                "settings.pascal_smart_highlighting",
+                "Pascal: smart property/export highlighting",
+            ),
+            (
+                "settings.haskell_allow_hash",
+                "Haskell: allow trailing # on identifiers (MagicHash)",
+            ),
+            (
+                "settings.haskell_allow_quotes",
+                "Haskell: highlight quoted names and promoted constructors",
+            ),
+            (
+                "settings.haskell_allow_questionmark",
+                "Haskell: allow ? to start implicit parameters",
+            ),
+            (
+                "settings.haskell_highlight_safe",
+                "Haskell: highlight the safe keyword in imports",
+            ),
+            (
+                "settings.haskell_cpp",
+                "Haskell: highlight C-preprocessor lines",
+            ),
+            (
                 "settings.verilog_track_preprocessor",
                 "Verilog: track preprocessor conditionals",
             ),

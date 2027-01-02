@@ -5,19 +5,13 @@
 //! are used: `lexer.haskell.allow.hash` and `lexer.haskell.allow.quotes` are
 //! enabled, `lexer.haskell.allow.questionmark` is disabled,
 //! `lexer.haskell.import.safe` and `lexer.haskell.cpp` are enabled, and
-//! `styling.within.preprocessor` is disabled. Option configuration is not
-//! wired through this crate yet.
+//! `styling.within.preprocessor` is disabled. The five boolean options are
+//! read from the process-wide runtime settings
+//! (`set_haskell_allow_hash` / `set_haskell_allow_quotes` /
+//! `set_haskell_allow_questionmark` / `set_haskell_highlight_safe` /
+//! `set_haskell_cpp`) at lexer construction time.
 
 use crate::lexer::*;
-
-/// `lexer.haskell.allow.hash` (GHC `MagicHash`) default.
-const HASKELL_MAGIC_HASH: bool = true;
-/// `lexer.haskell.allow.quotes` (Template Haskell / DataKinds) default.
-const HASKELL_ALLOW_QUOTES: bool = true;
-/// `lexer.haskell.import.safe` default.
-const HASKELL_HIGHLIGHT_SAFE: bool = true;
-/// `lexer.haskell.cpp` default (CPP highlighting enabled).
-const HASKELL_CPP: bool = true;
 
 /// Whether `ch` is a Haskell letter (upstream `IsHaskellLetter`).
 fn is_haskell_letter(ch: char) -> bool {
@@ -150,17 +144,22 @@ fn scan_haskell_comment_body(
 }
 
 /// Scan a Haskell double-quoted string; `body_start` is the index after the
-/// opening quote (or 0 for a continued string line).
+/// opening quote (or 0 for a continued string line). `magic_hash` is
+/// `lexer.haskell.allow.hash`.
 /// Returns `(end, kind, continued)`: `continued` is true for a trailing
 /// unescaped backslash that carries the string onto the next line.
-fn scan_haskell_string(chars: &[char], body_start: usize) -> (usize, TokenKind, bool) {
+fn scan_haskell_string(
+    chars: &[char],
+    body_start: usize,
+    magic_hash: bool,
+) -> (usize, TokenKind, bool) {
     let n = chars.len();
     let mut pos = body_start;
     while pos < n {
         let ch = chars[pos];
         if ch == '"' {
             let mut end = pos + 1;
-            if HASKELL_MAGIC_HASH && chars.get(end) == Some(&'#') {
+            if magic_hash && chars.get(end) == Some(&'#') {
                 end += 1;
             }
             return (end, TokenKind::String, false);
@@ -178,13 +177,14 @@ fn scan_haskell_string(chars: &[char], body_start: usize) -> (usize, TokenKind, 
 }
 
 /// Scan a Haskell character literal starting at the opening quote `start`.
-fn scan_haskell_character(chars: &[char], start: usize) -> (usize, TokenKind) {
+/// `magic_hash` is `lexer.haskell.allow.hash`.
+fn scan_haskell_character(chars: &[char], start: usize, magic_hash: bool) -> (usize, TokenKind) {
     let n = chars.len();
     let mut pos = start + 1;
     while pos < n {
         if chars[pos] == '\'' {
             let mut end = pos + 1;
-            if HASKELL_MAGIC_HASH && chars.get(end) == Some(&'#') {
+            if magic_hash && chars.get(end) == Some(&'#') {
                 end += 1;
             }
             return (end, TokenKind::Char);
@@ -204,8 +204,9 @@ fn scan_haskell_character(chars: &[char], start: usize) -> (usize, TokenKind) {
 /// Scan a Haskell numeric literal starting at `start` (a digit). Handles
 /// decimal, `0x`/`0X` hex, `0o`/`0O` octal, `0b`/`0B` binary (an extension
 /// over current upstream `LexHaskell`), fractional parts and `e` exponents,
-/// plus up to two trailing `#` magic hashes.
-fn scan_haskell_number(chars: &[char], start: usize) -> usize {
+/// plus up to two trailing `#` magic hashes. `magic_hash` is
+/// `lexer.haskell.allow.hash`.
+fn scan_haskell_number(chars: &[char], start: usize, magic_hash: bool) -> usize {
     let n = chars.len();
     let mut pos = start;
     let mut base = 10u32;
@@ -260,7 +261,7 @@ fn scan_haskell_number(chars: &[char], start: usize) -> usize {
             }
             continue;
         }
-        if HASKELL_MAGIC_HASH && ch == '#' {
+        if magic_hash && ch == '#' {
             pos += 1;
             if pos < n && chars[pos] == '#' {
                 pos += 1;
@@ -356,7 +357,7 @@ impl Lexer {
             }
             break;
         }
-        if HASKELL_MAGIC_HASH {
+        if self.haskell_allow_hash {
             while pos < n && chars[pos] == '#' {
                 pos += 1;
             }
@@ -392,7 +393,7 @@ impl Lexer {
                 style = TokenKind::ModuleName;
             }
         } else if mode == Import1
-            && (text == "qualified" || (HASKELL_HIGHLIGHT_SAFE && text == "safe"))
+            && (text == "qualified" || (self.haskell_highlight_safe && text == "safe"))
         {
             style = TokenKind::Keyword;
             new_mode = Import1;
@@ -465,7 +466,7 @@ impl Lexer {
 
         // Preprocessor lines: at line start with `#` (unless disabled), or a
         // line continued from a previous preprocessor line ending in `\`.
-        if hs.preprocessor_continued || (HASKELL_CPP && n > 0 && chars[0] == '#') {
+        if hs.preprocessor_continued || (self.haskell_cpp && n > 0 && chars[0] == '#') {
             if n > 0 {
                 tokens.push(Token::new(0, n, TokenKind::HaskellPreprocessor));
             }
@@ -490,7 +491,7 @@ impl Lexer {
                 pos = n;
             }
         } else if string_continued && !pragma {
-            let (end, kind, continued) = scan_haskell_string(&chars, 0);
+            let (end, kind, continued) = scan_haskell_string(&chars, 0, self.haskell_allow_hash);
             if end > 0 {
                 tokens.push(Token::new(0, end, kind));
             }
@@ -543,7 +544,7 @@ impl Lexer {
             let ch = chars[pos];
             if ch.is_ascii_digit() {
                 mode = HaskellKeywordMode::Default;
-                let end = scan_haskell_number(&chars, pos);
+                let end = scan_haskell_number(&chars, pos, self.haskell_allow_hash);
                 tokens.push(Token::new(pos, end, TokenKind::Number));
                 pos = end;
                 continue 'outer;
@@ -583,7 +584,8 @@ impl Lexer {
                 }
             }
             if ch == '"' {
-                let (end, kind, continued) = scan_haskell_string(&chars, pos + 1);
+                let (end, kind, continued) =
+                    scan_haskell_string(&chars, pos + 1, self.haskell_allow_hash);
                 if end > pos {
                     tokens.push(Token::new(pos, end, kind));
                 }
@@ -601,7 +603,7 @@ impl Lexer {
                     break 'outer;
                 }
                 let c1 = chars[pos + 1];
-                if HASKELL_ALLOW_QUOTES
+                if self.haskell_allow_quotes
                     && c1 == '\''
                     && chars
                         .get(pos + 2)
@@ -614,7 +616,7 @@ impl Lexer {
                     pos = end;
                     continue 'outer;
                 }
-                if HASKELL_ALLOW_QUOTES && chars.get(pos + 2).copied() != Some('\'') {
+                if self.haskell_allow_quotes && chars.get(pos + 2).copied() != Some('\'') {
                     if is_haskell_word_start(c1) {
                         let (end, kind, new_mode) =
                             self.scan_haskell_identifier(&chars, pos, pos + 1, mode);
@@ -635,12 +637,34 @@ impl Lexer {
                         continue 'outer;
                     }
                 }
-                let (end, kind) = scan_haskell_character(&chars, pos);
+                let (end, kind) = scan_haskell_character(&chars, pos, self.haskell_allow_hash);
                 tokens.push(Token::new(pos, end, kind));
                 pos = end;
                 if pos >= n {
                     break 'outer;
                 }
+                continue 'outer;
+            }
+            if ch == '?' {
+                mode = HaskellKeywordMode::Default;
+                // With `lexer.haskell.allow.questionmark`, a `?` followed by a
+                // lowercase word start begins an implicit-parameter name:
+                // LexHaskell extends the identifier over the `?` (GHC
+                // `ImplicitParams`).
+                if self.haskell_allow_questionmark
+                    && chars
+                        .get(pos + 1)
+                        .is_some_and(|c| is_haskell_word_start(*c) && !is_haskell_upper(*c))
+                {
+                    let (end, kind, new_mode) =
+                        self.scan_haskell_identifier(&chars, pos, pos + 1, mode);
+                    tokens.push(Token::new(pos, end, kind));
+                    mode = new_mode;
+                    pos = end;
+                    continue 'outer;
+                }
+                let end = self.scan_haskell_operator(&chars, pos, pos, false, &mut tokens);
+                pos = end;
                 continue 'outer;
             }
             if is_haskell_operator_char(ch) {

@@ -121,6 +121,12 @@ impl NotepadApp {
         npp_core::lexer::set_sql_backslash_escape(self.config.backslash_escape_sql);
         npp_core::lexer::set_matlab_octave_mode(self.config.matlab_octave_mode);
         npp_core::lexer::set_vb_multiline_strings(self.config.vb_multiline_strings);
+        npp_core::lexer::set_pascal_smart_highlighting(self.config.pascal_smart_highlighting);
+        npp_core::lexer::set_haskell_allow_hash(self.config.haskell_allow_hash);
+        npp_core::lexer::set_haskell_allow_quotes(self.config.haskell_allow_quotes);
+        npp_core::lexer::set_haskell_allow_questionmark(self.config.haskell_allow_questionmark);
+        npp_core::lexer::set_haskell_highlight_safe(self.config.haskell_highlight_safe);
+        npp_core::lexer::set_haskell_cpp(self.config.haskell_cpp);
         npp_core::lexer::set_verilog_track_preprocessor(self.config.verilog_track_preprocessor);
         npp_core::lexer::set_verilog_update_preprocessor(self.config.verilog_update_preprocessor);
         npp_core::lexer::set_verilog_port_styling(self.config.verilog_port_styling);

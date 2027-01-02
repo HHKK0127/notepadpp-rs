@@ -188,6 +188,12 @@ impl NotepadApp {
         let backslash_escape_sql = self.settings_draft.backslash_escape_sql;
         let matlab_octave_mode = self.settings_draft.matlab_octave_mode;
         let vb_multiline_strings = self.settings_draft.vb_multiline_strings;
+        let pascal_smart_highlighting = self.settings_draft.pascal_smart_highlighting;
+        let haskell_allow_hash = self.settings_draft.haskell_allow_hash;
+        let haskell_allow_quotes = self.settings_draft.haskell_allow_quotes;
+        let haskell_allow_questionmark = self.settings_draft.haskell_allow_questionmark;
+        let haskell_highlight_safe = self.settings_draft.haskell_highlight_safe;
+        let haskell_cpp = self.settings_draft.haskell_cpp;
         let verilog_track_preprocessor = self.settings_draft.verilog_track_preprocessor;
         let verilog_update_preprocessor = self.settings_draft.verilog_update_preprocessor;
         let verilog_port_styling = self.settings_draft.verilog_port_styling;
@@ -1368,6 +1374,77 @@ impl NotepadApp {
                         cx.listener(|this, _: &ClickEvent, _w, cx| {
                             this.settings_draft.vb_multiline_strings =
                                 !this.settings_draft.vb_multiline_strings;
+                            cx.notify();
+                        }),
+                    ),
+                ))
+                .child(settings_row(
+                    self.loc.get("settings.pascal_smart_highlighting"),
+                    toggle_switch(
+                        "set-pascal-smart-highlighting",
+                        pascal_smart_highlighting,
+                        cx.listener(|this, _: &ClickEvent, _w, cx| {
+                            this.settings_draft.pascal_smart_highlighting =
+                                !this.settings_draft.pascal_smart_highlighting;
+                            cx.notify();
+                        }),
+                    ),
+                ))
+                .child(settings_row(
+                    self.loc.get("settings.haskell_allow_hash"),
+                    toggle_switch(
+                        "set-haskell-allow-hash",
+                        haskell_allow_hash,
+                        cx.listener(|this, _: &ClickEvent, _w, cx| {
+                            this.settings_draft.haskell_allow_hash =
+                                !this.settings_draft.haskell_allow_hash;
+                            cx.notify();
+                        }),
+                    ),
+                ))
+                .child(settings_row(
+                    self.loc.get("settings.haskell_allow_quotes"),
+                    toggle_switch(
+                        "set-haskell-allow-quotes",
+                        haskell_allow_quotes,
+                        cx.listener(|this, _: &ClickEvent, _w, cx| {
+                            this.settings_draft.haskell_allow_quotes =
+                                !this.settings_draft.haskell_allow_quotes;
+                            cx.notify();
+                        }),
+                    ),
+                ))
+                .child(settings_row(
+                    self.loc.get("settings.haskell_allow_questionmark"),
+                    toggle_switch(
+                        "set-haskell-allow-questionmark",
+                        haskell_allow_questionmark,
+                        cx.listener(|this, _: &ClickEvent, _w, cx| {
+                            this.settings_draft.haskell_allow_questionmark =
+                                !this.settings_draft.haskell_allow_questionmark;
+                            cx.notify();
+                        }),
+                    ),
+                ))
+                .child(settings_row(
+                    self.loc.get("settings.haskell_highlight_safe"),
+                    toggle_switch(
+                        "set-haskell-import-safe",
+                        haskell_highlight_safe,
+                        cx.listener(|this, _: &ClickEvent, _w, cx| {
+                            this.settings_draft.haskell_highlight_safe =
+                                !this.settings_draft.haskell_highlight_safe;
+                            cx.notify();
+                        }),
+                    ),
+                ))
+                .child(settings_row(
+                    self.loc.get("settings.haskell_cpp"),
+                    toggle_switch(
+                        "set-haskell-cpp",
+                        haskell_cpp,
+                        cx.listener(|this, _: &ClickEvent, _w, cx| {
+                            this.settings_draft.haskell_cpp = !this.settings_draft.haskell_cpp;
                             cx.notify();
                         }),
                     ),

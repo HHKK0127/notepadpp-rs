@@ -2030,6 +2030,66 @@ fn pascal_smart_highlighting_enabled() -> bool {
     PASCAL_SMART_HIGHLIGHTING.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+static HASKELL_ALLOW_HASH: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+static HASKELL_ALLOW_QUOTES: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(true);
+static HASKELL_ALLOW_QUESTIONMARK: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+static HASKELL_HIGHLIGHT_SAFE: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(true);
+static HASKELL_CPP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
+/// Configure whether the Haskell lexer allows a trailing `#` on identifiers
+/// and literals (`lexer.haskell.allow.hash`, GHC `MagicHash`, default on).
+pub fn set_haskell_allow_hash(enabled: bool) {
+    HASKELL_ALLOW_HASH.store(enabled, std::sync::atomic::Ordering::Relaxed);
+}
+
+fn haskell_allow_hash_enabled() -> bool {
+    HASKELL_ALLOW_HASH.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Configure whether the Haskell lexer highlights Template Haskell name
+/// quotations and promoted constructors (`lexer.haskell.allow.quotes`,
+/// default on).
+pub fn set_haskell_allow_quotes(enabled: bool) {
+    HASKELL_ALLOW_QUOTES.store(enabled, std::sync::atomic::Ordering::Relaxed);
+}
+
+fn haskell_allow_quotes_enabled() -> bool {
+    HASKELL_ALLOW_QUOTES.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Configure whether `?` starts an implicit-parameter identifier
+/// (`lexer.haskell.allow.questionmark`, default off).
+pub fn set_haskell_allow_questionmark(enabled: bool) {
+    HASKELL_ALLOW_QUESTIONMARK.store(enabled, std::sync::atomic::Ordering::Relaxed);
+}
+
+fn haskell_allow_questionmark_enabled() -> bool {
+    HASKELL_ALLOW_QUESTIONMARK.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Configure whether the `safe` keyword is highlighted inside imports
+/// (`lexer.haskell.import.safe`, default on).
+pub fn set_haskell_highlight_safe(enabled: bool) {
+    HASKELL_HIGHLIGHT_SAFE.store(enabled, std::sync::atomic::Ordering::Relaxed);
+}
+
+fn haskell_highlight_safe_enabled() -> bool {
+    HASKELL_HIGHLIGHT_SAFE.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Configure whether the Haskell lexer highlights C-preprocessor lines
+/// (`lexer.haskell.cpp`, default on).
+pub fn set_haskell_cpp(enabled: bool) {
+    HASKELL_CPP.store(enabled, std::sync::atomic::Ordering::Relaxed);
+}
+
+fn haskell_cpp_enabled() -> bool {
+    HASKELL_CPP.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 // Verilog preprocessor tracking/updating previously ran unconditionally.
 // Keeping both true by default preserves that behaviour while exposing the
 // upstream LexVerilog properties (`lexer.verilog.track.preprocessor` /
@@ -2335,6 +2395,21 @@ pub struct Lexer {
     /// Whether Pascal property/export keywords use contextual highlighting
     /// (`lexer.pascal.smart.highlighting`).
     pascal_smart_highlighting: bool,
+    /// Whether Haskell identifiers/literals allow a trailing `#`
+    /// (`lexer.haskell.allow.hash`).
+    haskell_allow_hash: bool,
+    /// Whether Haskell Template Haskell / DataKinds quotations are recognised
+    /// (`lexer.haskell.allow.quotes`).
+    haskell_allow_quotes: bool,
+    /// Whether `?` starts an implicit-parameter identifier
+    /// (`lexer.haskell.allow.questionmark`).
+    haskell_allow_questionmark: bool,
+    /// Whether the `safe` keyword is highlighted inside imports
+    /// (`lexer.haskell.import.safe`).
+    haskell_highlight_safe: bool,
+    /// Whether Haskell C-preprocessor lines are highlighted
+    /// (`lexer.haskell.cpp`).
+    haskell_cpp: bool,
     /// Whether Rust lifetimes (`'a`) are recognised (`rust`).
     rust_lifetime: bool,
     /// Whether Rust raw strings (`r"…"`, `r#"…"#`) are recognised (`rust`).
@@ -2539,6 +2614,13 @@ impl Lexer {
             sql_backslash_escape: sql_backslash_escape_enabled(),
             vb_multiline_strings: vb_multiline_strings_enabled(),
             pascal_smart_highlighting: pascal_smart_highlighting_enabled(),
+            haskell_allow_hash: language.name() == "haskell" && haskell_allow_hash_enabled(),
+            haskell_allow_quotes: language.name() == "haskell" && haskell_allow_quotes_enabled(),
+            haskell_allow_questionmark: language.name() == "haskell"
+                && haskell_allow_questionmark_enabled(),
+            haskell_highlight_safe: language.name() == "haskell"
+                && haskell_highlight_safe_enabled(),
+            haskell_cpp: language.name() == "haskell" && haskell_cpp_enabled(),
             rust_lifetime: language.name() == "rust",
             rust_raw_string: language.name() == "rust",
             rust_macro: language.name() == "rust",
@@ -2723,6 +2805,11 @@ impl Lexer {
             sql_backslash_escape: true,
             vb_multiline_strings: false,
             pascal_smart_highlighting: false,
+            haskell_allow_hash: false,
+            haskell_allow_quotes: false,
+            haskell_allow_questionmark: false,
+            haskell_highlight_safe: false,
+            haskell_cpp: false,
             rust_lifetime: false,
             rust_raw_string: false,
             rust_macro: false,

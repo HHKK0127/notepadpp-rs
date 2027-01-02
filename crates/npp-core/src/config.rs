@@ -639,6 +639,31 @@ pub struct Config {
     /// (`lexer.vb.strings.multiline`, upstream default off).
     #[serde(default)]
     pub vb_multiline_strings: bool,
+    /// Pascal: context-sensitive highlighting of `property` declarations and
+    /// `exports` clauses (`lexer.pascal.smart.highlighting`, upstream default
+    /// on).
+    #[serde(default = "default_true")]
+    pub pascal_smart_highlighting: bool,
+    /// Haskell: allow a trailing `#` on identifiers and literals
+    /// (`lexer.haskell.allow.hash`, GHC `MagicHash`, upstream default on).
+    #[serde(default = "default_true")]
+    pub haskell_allow_hash: bool,
+    /// Haskell: highlight Template Haskell name quotations and promoted
+    /// constructors (`lexer.haskell.allow.quotes`, upstream default on).
+    #[serde(default = "default_true")]
+    pub haskell_allow_quotes: bool,
+    /// Haskell: allow `?` to start an implicit-parameter identifier
+    /// (`lexer.haskell.allow.questionmark`, upstream default off).
+    #[serde(default)]
+    pub haskell_allow_questionmark: bool,
+    /// Haskell: highlight the `safe` keyword inside imports
+    /// (`lexer.haskell.import.safe`, upstream default on).
+    #[serde(default = "default_true")]
+    pub haskell_highlight_safe: bool,
+    /// Haskell: highlight C-preprocessor lines (`lexer.haskell.cpp`, upstream
+    /// default on).
+    #[serde(default = "default_true")]
+    pub haskell_cpp: bool,
     /// Verilog: track `` `ifdef `` / `` `else `` / `` `endif `` conditional
     /// compilation (`lexer.verilog.track.preprocessor`). Defaults to true to
     /// preserve the port's previous always-on tracking.
@@ -947,6 +972,12 @@ impl Default for Config {
             backslash_escape_sql: true,
             matlab_octave_mode: false,
             vb_multiline_strings: false,
+            pascal_smart_highlighting: true,
+            haskell_allow_hash: true,
+            haskell_allow_quotes: true,
+            haskell_allow_questionmark: false,
+            haskell_highlight_safe: true,
+            haskell_cpp: true,
             verilog_track_preprocessor: true,
             verilog_update_preprocessor: true,
             verilog_port_styling: false,
@@ -1768,10 +1799,20 @@ impl Config {
             xml_escape(&self.uri_customized_schemes)
         ));
         out.push_str(&format!(
-            "        <GUIConfig name=\"MISC\" backSlashIsEscapeCharacterForSql=\"{}\" matlabOctaveMode=\"{}\" vbMultilineStrings=\"{}\" verilogTrackPreprocessor=\"{}\" verilogUpdatePreprocessor=\"{}\" verilogPortStyling=\"{}\" verilogAllUpperKeywords=\"{}\" />\n",
+            "        <GUIConfig name=\"MISC\" backSlashIsEscapeCharacterForSql=\"{}\" \
+matlabOctaveMode=\"{}\" vbMultilineStrings=\"{}\" pascalSmartHighlighting=\"{}\" \
+haskellAllowHash=\"{}\" haskellAllowQuotes=\"{}\" haskellAllowQuestionmark=\"{}\" \
+haskellImportSafe=\"{}\" haskellCpp=\"{}\" verilogTrackPreprocessor=\"{}\" \
+verilogUpdatePreprocessor=\"{}\" verilogPortStyling=\"{}\" verilogAllUpperKeywords=\"{}\" />\n",
             yesno(self.backslash_escape_sql),
             yesno(self.matlab_octave_mode),
             yesno(self.vb_multiline_strings),
+            yesno(self.pascal_smart_highlighting),
+            yesno(self.haskell_allow_hash),
+            yesno(self.haskell_allow_quotes),
+            yesno(self.haskell_allow_questionmark),
+            yesno(self.haskell_highlight_safe),
+            yesno(self.haskell_cpp),
             yesno(self.verilog_track_preprocessor),
             yesno(self.verilog_update_preprocessor),
             yesno(self.verilog_port_styling),
@@ -2187,6 +2228,24 @@ fn apply_guiconfig_attrs(config: &mut Config, name: &str, e: &quick_xml::events:
             }
             if let Some(v) = xml_bool(e, b"vbMultilineStrings") {
                 config.vb_multiline_strings = v;
+            }
+            if let Some(v) = xml_bool(e, b"pascalSmartHighlighting") {
+                config.pascal_smart_highlighting = v;
+            }
+            if let Some(v) = xml_bool(e, b"haskellAllowHash") {
+                config.haskell_allow_hash = v;
+            }
+            if let Some(v) = xml_bool(e, b"haskellAllowQuotes") {
+                config.haskell_allow_quotes = v;
+            }
+            if let Some(v) = xml_bool(e, b"haskellAllowQuestionmark") {
+                config.haskell_allow_questionmark = v;
+            }
+            if let Some(v) = xml_bool(e, b"haskellImportSafe") {
+                config.haskell_highlight_safe = v;
+            }
+            if let Some(v) = xml_bool(e, b"haskellCpp") {
+                config.haskell_cpp = v;
             }
             if let Some(v) = xml_bool(e, b"verilogTrackPreprocessor") {
                 config.verilog_track_preprocessor = v;
@@ -3213,6 +3272,65 @@ mod tests {
         assert!(!parsed.verilog_update_preprocessor);
         assert!(parsed.verilog_port_styling);
         assert!(parsed.verilog_allupper_keywords);
+    }
+
+    #[test]
+    fn pascal_and_haskell_lexer_options_roundtrip_json_and_xml() {
+        let c = Config::default();
+        assert!(c.pascal_smart_highlighting);
+        assert!(c.haskell_allow_hash);
+        assert!(c.haskell_allow_quotes);
+        assert!(!c.haskell_allow_questionmark);
+        assert!(c.haskell_highlight_safe);
+        assert!(c.haskell_cpp);
+        let missing: Config = serde_json::from_str("{}").unwrap();
+        assert!(missing.pascal_smart_highlighting);
+        assert!(missing.haskell_allow_hash);
+        assert!(missing.haskell_allow_quotes);
+        assert!(!missing.haskell_allow_questionmark);
+        assert!(missing.haskell_highlight_safe);
+        assert!(missing.haskell_cpp);
+
+        let c = Config {
+            pascal_smart_highlighting: false,
+            haskell_allow_hash: false,
+            haskell_allow_quotes: false,
+            haskell_allow_questionmark: true,
+            haskell_highlight_safe: false,
+            haskell_cpp: false,
+            ..Config::default()
+        };
+        let json = serde_json::to_string(&c).unwrap();
+        let round: Config = serde_json::from_str(&json).unwrap();
+        assert!(!round.pascal_smart_highlighting);
+        assert!(!round.haskell_allow_hash);
+        assert!(!round.haskell_allow_quotes);
+        assert!(round.haskell_allow_questionmark);
+        assert!(!round.haskell_highlight_safe);
+        assert!(!round.haskell_cpp);
+
+        let xml = c.to_xml();
+        assert!(xml.contains("pascalSmartHighlighting=\"no\""));
+        assert!(xml.contains("haskellAllowHash=\"no\""));
+        assert!(xml.contains("haskellAllowQuotes=\"no\""));
+        assert!(xml.contains("haskellAllowQuestionmark=\"yes\""));
+        assert!(xml.contains("haskellImportSafe=\"no\""));
+        assert!(xml.contains("haskellCpp=\"no\""));
+        let parsed = Config::from_xml(&xml);
+        assert!(!parsed.pascal_smart_highlighting);
+        assert!(!parsed.haskell_allow_hash);
+        assert!(!parsed.haskell_allow_quotes);
+        assert!(parsed.haskell_allow_questionmark);
+        assert!(!parsed.haskell_highlight_safe);
+        assert!(!parsed.haskell_cpp);
+
+        let defaults = Config::default().to_xml();
+        assert!(defaults.contains("pascalSmartHighlighting=\"yes\""));
+        assert!(defaults.contains("haskellAllowHash=\"yes\""));
+        assert!(defaults.contains("haskellAllowQuotes=\"yes\""));
+        assert!(defaults.contains("haskellAllowQuestionmark=\"no\""));
+        assert!(defaults.contains("haskellImportSafe=\"yes\""));
+        assert!(defaults.contains("haskellCpp=\"yes\""));
     }
 
     #[test]
