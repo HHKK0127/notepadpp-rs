@@ -50,6 +50,7 @@ mod perl;
 mod php;
 mod powershell;
 mod props;
+mod rust;
 mod shell;
 mod sql;
 mod tcl;

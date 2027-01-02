@@ -240,6 +240,22 @@ pub enum TokenKind {
     Lifetime,
     /// A Rust macro name (`println!`, `vec!`, `macro_rules!`).
     Macro,
+    /// A Rust regular string literal (`"…"`, `REGULAR STRING`).
+    RustString,
+    /// A Rust raw string literal (`r"…"`, `r#"…"#`, `RAW STRING`).
+    RustRawString,
+    /// A Rust byte string literal (`b"…"`, `BYTE STRING`).
+    RustByteString,
+    /// A Rust raw byte string literal (`br#"…"#`, `RAW BYTE STRING`).
+    RustRawByteString,
+    /// A Rust byte character literal (`b'a'`, `BYTE CHARACTER`).
+    RustByteCharacter,
+    /// A Rust C string literal (`c"…"`, `C STRING`).
+    RustCString,
+    /// A Rust raw C string literal (`cr#"…"#`, `RAW C STRING`).
+    RustRawCString,
+    /// A Rust lexical error (`LEXICAL ERROR`).
+    RustLexError,
     /// A Perl scalar variable (`$name`, `$_`, `$1`, `$Foo::Bar`).
     PerlScalar,
     /// A Perl array variable (`@name`, `@_`).
@@ -643,10 +659,19 @@ impl TokenKind {
             ],
             TokenKind::CommentLine => &["COMMENT LINE", "LINE COMMENT", "COMMENT"],
             TokenKind::CommentLineBang => &["COMMENT LINE BANG", "COMMENT LINE", "COMMENT"],
-            TokenKind::CommentDoc => &["COMMENT DOC", "COMMENT DOCUMENTATION", "COMMENT"],
-            TokenKind::CommentLineDoc => {
-                &["COMMENT LINE DOC", "COMMENT DOC", "COMMENT LINE", "COMMENT"]
-            }
+            TokenKind::CommentDoc => &[
+                "BLOCK DOC COMMENT",
+                "COMMENT DOC",
+                "COMMENT DOCUMENTATION",
+                "COMMENT",
+            ],
+            TokenKind::CommentLineDoc => &[
+                "LINE DOC COMMENT",
+                "COMMENT LINE DOC",
+                "COMMENT DOC",
+                "COMMENT LINE",
+                "COMMENT",
+            ],
             TokenKind::Regex => &["REGEX", "REGULAR EXPRESSION", "STRING"],
             TokenKind::VerboseRegex => &["VERBOSE REGEX", "REGEX"],
             TokenKind::VerboseRegexComment => &["VERBOSE REGEX COMMENT", "VERBOSE REGEX"],
@@ -721,6 +746,14 @@ impl TokenKind {
             TokenKind::Symbol => &["SYMBOL"],
             TokenKind::Lifetime => &["LIFETIME"],
             TokenKind::Macro => &["MACRO"],
+            TokenKind::RustString => &["REGULAR STRING", "STRING"],
+            TokenKind::RustRawString => &["RAW STRING", "STRING"],
+            TokenKind::RustByteString => &["BYTE STRING", "STRING"],
+            TokenKind::RustRawByteString => &["RAW BYTE STRING", "BYTE STRING", "STRING"],
+            TokenKind::RustByteCharacter => &["BYTE CHARACTER", "CHARACTER"],
+            TokenKind::RustCString => &["C STRING", "STRING"],
+            TokenKind::RustRawCString => &["RAW C STRING", "C STRING", "STRING"],
+            TokenKind::RustLexError => &["LEXICAL ERROR", "ERROR"],
             TokenKind::PerlScalar => &["SCALAR"],
             TokenKind::PerlArray => &["ARRAY"],
             TokenKind::PerlHash => &["HASH"],
@@ -1448,6 +1481,34 @@ pub struct HaskellLineState {
     pub preprocessor_continued: bool,
 }
 
+/// Rust string literal family carried across lines (`LexRust` `StringType`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum RustStringType {
+    /// A regular `"…"` string (`SCE_RUST_STRING`).
+    #[default]
+    String,
+    /// A byte string `b"…"` (`SCE_RUST_BYTESTRING`).
+    ByteString,
+    /// A C string `c"…"` (`SCE_RUST_CSTRING`).
+    CString,
+    /// A raw string `r"…"` / `r#"…"#` (`SCE_RUST_STRINGR`).
+    RawString,
+    /// A raw byte string `br"…"` / `br#"…"#` (`SCE_RUST_BYTESTRINGR`).
+    RawByteString,
+    /// A raw C string `cr"…"` / `cr#"…"#` (`SCE_RUST_CSTRINGR`).
+    RawCString,
+}
+
+/// Rust: an open multi-line string resumed on the next line (`LexRust`
+/// `initStyle` plus the Scintilla line state that carries the raw hash count).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RustStringState {
+    /// An unclosed regular / byte / C string (`ResumeString`).
+    Quoted(RustStringType),
+    /// An unclosed raw string with its open `#` delimiter count.
+    Raw { hashes: u8, kind: RustStringType },
+}
+
 /// Lexer state carried from one line to the next.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct LexState {
@@ -1715,6 +1776,13 @@ pub struct LexState {
     /// Caml: SML `\ ... \` whitespace escape carried across lines, with the
     /// outer literal kind whose style resumes after the closing `\`.
     pub caml_sml_white: Option<CamlWhiteOuter>,
+    /// Rust: open `/* ... */` comment nesting depth (0 outside, 1 for the
+    /// outer comment, higher for nested comments).
+    pub rust_block_comment_depth: u32,
+    /// Rust: whether the open block comment is a doc comment (`/**` / `/*!`).
+    pub rust_block_comment_doc: bool,
+    /// Rust: an unclosed string literal carried across lines.
+    pub rust_string: Option<RustStringState>,
     /// Markdown: active fenced code block (` ``` ` / `~~~`), if any.
     pub markdown_fence: Option<MarkdownFenceState>,
     /// Markdown: active 4-space/tab indented code block carried across lines.
@@ -1882,6 +1950,9 @@ impl LexState {
         self.caml_comment_depth = 0;
         self.caml_in_string = false;
         self.caml_sml_white = None;
+        self.rust_block_comment_depth = 0;
+        self.rust_block_comment_doc = false;
+        self.rust_string = None;
         self.markdown_fence = None;
         self.markdown_indented_code = false;
         self.markdown_html_tag = None;
@@ -1976,6 +2047,10 @@ pub enum LexerKind {
     /// character literals, tags, line directives, numbers, keyword classes
     /// and operators.
     Caml,
+    /// Rust: nested `/* */` and `//` line/doc comments, lifetimes, macros,
+    /// regular/byte/C strings, raw strings (`r#"…"#`), keyword classes and
+    /// operators (`LexRust`).
+    Rust,
 }
 
 static SQL_BACKSLASH_ESCAPE: std::sync::atomic::AtomicBool =
@@ -2410,12 +2485,6 @@ pub struct Lexer {
     /// Whether Haskell C-preprocessor lines are highlighted
     /// (`lexer.haskell.cpp`).
     haskell_cpp: bool,
-    /// Whether Rust lifetimes (`'a`) are recognised (`rust`).
-    rust_lifetime: bool,
-    /// Whether Rust raw strings (`r"…"`, `r#"…"#`) are recognised (`rust`).
-    rust_raw_string: bool,
-    /// Whether Rust macro names (`name!`) are recognised (`rust`).
-    rust_macro: bool,
     /// Whether backtick raw strings (`` `…` ``) are recognised (Go / D).
     backtick_raw: bool,
     /// Whether Swift raw strings (`#"…"#`, `#"""…"""#`) are recognised.
@@ -2620,9 +2689,6 @@ impl Lexer {
                 && haskell_allow_questionmark_enabled(),
             haskell_import_safe: language.name() == "haskell" && haskell_import_safe_enabled(),
             haskell_cpp: language.name() == "haskell" && haskell_cpp_enabled(),
-            rust_lifetime: language.name() == "rust",
-            rust_raw_string: language.name() == "rust",
-            rust_macro: language.name() == "rust",
             backtick_raw: matches!(
                 language.name(),
                 "go" | "d" | "javascript" | "typescript" | "javascript.js" | "php"
@@ -2809,9 +2875,6 @@ impl Lexer {
             haskell_allow_questionmark: false,
             haskell_import_safe: false,
             haskell_cpp: false,
-            rust_lifetime: false,
-            rust_raw_string: false,
-            rust_macro: false,
             backtick_raw: false,
             swift_raw: false,
             ruby_percent: false,
@@ -2873,6 +2936,7 @@ impl Lexer {
             LexerKind::CoffeeScript => self.tokenize_coffeescript(line, state),
             LexerKind::Haskell => self.tokenize_haskell(line, state),
             LexerKind::Caml => self.tokenize_caml(line, state),
+            LexerKind::Rust => self.tokenize_rust(line, state),
             _ => self.tokenize_code(line, state),
         }
     }
@@ -3256,25 +3320,6 @@ fn scan_delimited(chars: &[char], start: usize, open: char) -> Option<usize> {
         j += 1;
     }
     None
-}
-
-/// Scan a Rust raw string opener at `start` (just after the `r`/`br` prefix).
-/// Returns `(end, closed, hashes)`; `hashes` is the number of `#` delimiters.
-fn scan_rust_raw(chars: &[char], start: usize) -> Option<(usize, bool, u8)> {
-    let n = chars.len();
-    let mut j = start;
-    let mut hashes = 0u8;
-    while j < n && chars[j] == '#' {
-        hashes = hashes.saturating_add(1);
-        j += 1;
-    }
-    if j >= n || chars[j] != '"' {
-        return None;
-    }
-    match find_raw_close(chars, j + 1, hashes, false) {
-        Some(end) => Some((end, true, hashes)),
-        None => Some((n, false, hashes)),
-    }
 }
 
 /// Scan a Swift raw string opener at `i` (the first `#`). Returns

@@ -409,9 +409,15 @@ fn javascript_regex_literals() {
 
 #[test]
 fn doc_comments() {
-    // Rust `///` → CommentDoc
+    // Rust distinguishes line and block documentation comments (`LexRust`):
+    // `///`/`//!` → CommentLineDoc, `/**`/`/*!` → CommentDoc.
     let l = lexer("rust");
     let kinds = tokens_of(&l, "/// foo");
+    assert!(
+        kinds.iter().any(|(k, _)| *k == TokenKind::CommentLineDoc),
+        "{kinds:?}"
+    );
+    let kinds = tokens_of(&l, "/** foo */");
     assert!(
         kinds.iter().any(|(k, _)| *k == TokenKind::CommentDoc),
         "{kinds:?}"
@@ -620,23 +626,30 @@ fn rust_raw_strings() {
     let lexer = lexer("rust");
     let kinds = tokens_of(&lexer, "let s = r\"\\d+\";");
     assert!(
-        kinds.contains(&(TokenKind::String, "r\"\\d+\"".to_string())),
+        kinds.contains(&(TokenKind::RustRawString, "r\"\\d+\"".to_string())),
         "{kinds:?}"
     );
     let kinds = tokens_of(&lexer, "let s = r#\"a\"b\"#;");
     assert!(
-        kinds.contains(&(TokenKind::String, "r#\"a\"b\"#".to_string())),
+        kinds.contains(&(TokenKind::RustRawString, "r#\"a\"b\"#".to_string())),
         "{kinds:?}"
     );
-    // A raw string may span lines.
+    // A raw string may span lines; the open hash count is carried in the
+    // dedicated Rust string state.
     let (_, state) = lexer.tokenize_line("let s = r#\"line1", LexState::default());
-    assert_eq!(state.raw_hashes, Some(1));
+    assert_eq!(
+        state.rust_string,
+        Some(RustStringState::Raw {
+            hashes: 1,
+            kind: RustStringType::RawString
+        })
+    );
     let (tokens, state) = lexer.tokenize_line("line2\"#;", state);
     assert!(
-        tokens.iter().any(|t| t.kind == TokenKind::String),
+        tokens.iter().any(|t| t.kind == TokenKind::RustRawString),
         "{tokens:?}"
     );
-    assert_eq!(state.raw_hashes, None);
+    assert_eq!(state.rust_string, None);
 }
 
 #[test]

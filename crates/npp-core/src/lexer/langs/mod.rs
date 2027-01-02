@@ -47,6 +47,7 @@ const KIND_OVERRIDES: &[(&str, LexerKind)] = &[
     ("coffeescript", LexerKind::CoffeeScript),
     ("haskell", LexerKind::Haskell),
     ("caml", LexerKind::Caml),
+    ("rust", LexerKind::Rust),
 ];
 
 /// Get the explicit [`LexerKind`] for `language`, if one is defined
@@ -102,6 +103,7 @@ mod matlab;
 mod pascal;
 mod powershell;
 mod props;
+mod rust;
 mod sql;
 mod tcl;
 mod toml;

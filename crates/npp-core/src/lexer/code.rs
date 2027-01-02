@@ -939,23 +939,6 @@ impl Lexer {
                 continue;
             }
 
-            // Rust lifetime (`'a`, `'static`): a quote followed by an
-            // identifier that is not closed by another quote.
-            if self.rust_lifetime
-                && c == '\''
-                && chars.get(i + 1).copied().is_some_and(is_ident_start)
-                && chars.get(i + 2) != Some(&'\'')
-            {
-                let mut j = i + 1;
-                while j < n && is_ident_continue(chars[j]) {
-                    j += 1;
-                }
-                tokens.push(Token::new(i, j, TokenKind::Lifetime));
-                i = j;
-                prev_value = true;
-                continue;
-            }
-
             // Ruby `%`-literal (`%w[…]`, `%q(…)`, `%r{…}`, `%i[…]`).
             if self.ruby_percent
                 && c == '%'
@@ -1320,7 +1303,7 @@ impl Lexer {
                 } else {
                     None
                 };
-                let mut j = if let Some(end) = perl_quote_operator_end {
+                let j = if let Some(end) = perl_quote_operator_end {
                     end
                 } else if self.perl_mode {
                     scan_perl_qualified_identifier(&chars, i).unwrap_or(i + 1)
@@ -1332,23 +1315,7 @@ impl Lexer {
                     }
                     j
                 };
-                let mut word: String = chars[i..j].iter().collect();
-                // Rust raw identifier (`r#foo`): consume as one identifier so
-                // the `#` is not misread as a preprocessor directive.
-                let mut rust_raw_ident = false;
-                if self.rust_macro
-                    && word == "r"
-                    && chars.get(j) == Some(&'#')
-                    && chars.get(j + 1).is_some_and(|ch| is_ident_start(*ch))
-                {
-                    let mut k = j + 2;
-                    while k < n && is_ident_continue(chars[k]) {
-                        k += 1;
-                    }
-                    j = k;
-                    word = chars[i..j].iter().collect();
-                    rust_raw_ident = true;
-                }
+                let word: String = chars[i..j].iter().collect();
                 // R raw string literal (`r"(...)"`, `R'--[...]--'`).
                 if self.r_mode
                     && matches!(word.as_str(), "r" | "R")
@@ -1451,20 +1418,6 @@ impl Lexer {
                     prev_value = true;
                     continue;
                 }
-                // Rust raw strings (`r"…"`, `r#"…"#`, `br#"…"#`).
-                if self.rust_raw_string
-                    && matches!(word.as_str(), "r" | "br")
-                    && let Some((end, closed, hashes)) = scan_rust_raw(&chars, j)
-                {
-                    tokens.push(Token::new(i, end, TokenKind::String));
-                    i = end;
-                    prev_value = true;
-                    if !closed {
-                        state.raw_hashes = Some(hashes);
-                        state.raw_triple = false;
-                    }
-                    continue;
-                }
                 // D token strings (`q"(…)"`, `q"[…]")`).
                 if self.d_token_string
                     && word == "q"
@@ -1474,20 +1427,6 @@ impl Lexer {
                     tokens.push(Token::new(i, end, TokenKind::String));
                     i = end;
                     prev_value = true;
-                    continue;
-                }
-                // Rust macro names (`println!`, `vec!`, `macro_rules!`):
-                // matching LexRust, an identifier immediately followed by
-                // `!` is a macro (including the `!`). `!=` is an operator.
-                if self.rust_macro
-                    && !rust_raw_ident
-                    && chars.get(j) == Some(&'!')
-                    && chars.get(j + 1) != Some(&'=')
-                {
-                    let end = j + 1;
-                    tokens.push(Token::new(i, end, TokenKind::Macro));
-                    prev_value = true;
-                    i = end;
                     continue;
                 }
                 // Python string prefixes (`f"…"`, `r'…'`, `b"…"`, `rb"…"`).

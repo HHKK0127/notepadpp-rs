@@ -5398,6 +5398,14 @@ pub(crate) fn fallback_token_color(kind: TokenKind, default_rgb: u32) -> u32 {
         TokenKind::InstanceVar | TokenKind::ClassVar | TokenKind::Symbol => default_rgb,
         TokenKind::Lifetime => 0x007F7F,
         TokenKind::Macro => 0x7F7F00,
+        TokenKind::RustString
+        | TokenKind::RustByteString
+        | TokenKind::RustCString
+        | TokenKind::RustByteCharacter => 0x7F007F,
+        TokenKind::RustRawString | TokenKind::RustRawByteString | TokenKind::RustRawCString => {
+            0xB090B0
+        }
+        TokenKind::RustLexError => 0xCC0000,
         TokenKind::PerlScalar => 0xFF8000,
         TokenKind::PerlArray => 0xCF34CF,
         TokenKind::PerlHash => 0x8080C0,
@@ -8337,6 +8345,22 @@ mod tests {
         assert_eq!(fallback_token_color(TokenKind::HereQ, 0), 0xFF0000);
         assert_eq!(fallback_token_color(TokenKind::Lifetime, 0), 0x007F7F);
         assert_eq!(fallback_token_color(TokenKind::Macro, 0), 0x7F7F00);
+        for kind in [
+            TokenKind::RustString,
+            TokenKind::RustByteString,
+            TokenKind::RustCString,
+            TokenKind::RustByteCharacter,
+        ] {
+            assert_eq!(fallback_token_color(kind, 0), 0x7F007F, "{kind:?}");
+        }
+        for kind in [
+            TokenKind::RustRawString,
+            TokenKind::RustRawByteString,
+            TokenKind::RustRawCString,
+        ] {
+            assert_eq!(fallback_token_color(kind, 0), 0xB090B0, "{kind:?}");
+        }
+        assert_eq!(fallback_token_color(TokenKind::RustLexError, 0), 0xCC0000);
         assert_eq!(fallback_token_color(TokenKind::PerlScalar, 0), 0xFF8000);
         assert_eq!(fallback_token_color(TokenKind::PerlArray, 0), 0xCF34CF);
         assert_eq!(fallback_token_color(TokenKind::PerlHash, 0), 0x8080C0);
@@ -8519,7 +8543,7 @@ mod tests {
         assert_eq!(comment_text, "// コメント");
         let string = segments
             .iter()
-            .find(|(_, _, kind, _)| *kind == TokenKind::String)
+            .find(|(_, _, kind, _)| *kind == TokenKind::RustString)
             .expect("string token");
         let string_text: String = chars[string.0..string.1].iter().collect();
         assert!(string_text.contains("値"), "{string_text:?}");
