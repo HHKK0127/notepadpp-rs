@@ -10,9 +10,11 @@
 //! * An identifier immediately followed by `!` is a macro, even when the next
 //!   character is `=` (`a!=b` yields the macro `a!`), matching
 //!   `ScanIdentifier`.
-//! * A C string left open at the end of a line resumes through
-//!   `ResumeRawString` with a hash count of 0, because `LexerRust::Lex`
-//!   dispatches `SCE_RUST_CSTRING` to `ResumeRawString`.
+//! * A C string left open at the end of a line is resumed with the
+//!   escape-aware scanner, matching upstream's initial full lex
+//!   (`ResumeString`). Upstream's `initStyle` path instead calls
+//!   `ResumeRawString`, so its first pass and its re-lex pass disagree for
+//!   `c"…\"…"` spanning lines; this port picks the initial-pass behaviour.
 //! * The `#!` shebang line comment is recognised at the start of any line here
 //!   rather than only at document position 0, because the line tokenizer has no
 //!   document offset.
@@ -668,20 +670,11 @@ impl Lexer {
                     }
                     i = end;
                 }
-                // Upstream dispatches `SCE_RUST_CSTRING` to `ResumeRawString`
-                // with the previous line state (always 0).
-                RustStringState::Quoted(RustStringType::CString) => {
-                    let (end, closed) =
-                        scan_rust_raw_string(&chars, 0, 0, 0, RustStringType::CString, &mut tokens);
-                    if !closed && end >= n {
-                        state.rust_string = Some(RustStringState::Raw {
-                            hashes: 0,
-                            kind: RustStringType::CString,
-                        });
-                        return (tokens, state);
-                    }
-                    i = end;
-                }
+                // Upstream's `initStyle` path sends `SCE_RUST_CSTRING` to
+                // `ResumeRawString` (no escape handling) while its initial
+                // full lex uses `ResumeString` (escapes handled), so the two
+                // passes disagree. Resume regular, byte and C strings with the
+                // escape-aware scanner to match the initial full lex.
                 RustStringState::Quoted(kind) => {
                     let (end, closed) = scan_rust_string(&chars, 0, 0, kind, &mut tokens);
                     if !closed && end >= n {

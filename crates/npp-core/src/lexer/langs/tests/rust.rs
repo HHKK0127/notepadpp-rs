@@ -295,7 +295,9 @@ fn rust_multiline_string_state() {
     );
     assert_eq!(state, LexState::default());
 
-    // A C string resumes through `ResumeRawString` with a hash count of 0.
+    // A C string resumes with the escape-aware scanner (upstream's initial
+    // full lex). A preceding backslash escapes the quote so the string stays
+    // open and the following line is not swallowed by a leaked state.
     let line1 = "c\"cstr";
     let (tokens, state) = rust.tokenize_line(line1, LexState::default());
     assert_eq!(
@@ -313,6 +315,36 @@ fn rust_multiline_string_state() {
         token_texts(line2, &tokens),
         vec![
             (TokenKind::RustCString, "more\"".to_string()),
+            (TokenKind::Operator, ";".to_string()),
+        ]
+    );
+    assert_eq!(state, LexState::default());
+
+    let line1 = "c\"a\\";
+    let (tokens, state) = rust.tokenize_line(line1, LexState::default());
+    assert_eq!(
+        token_texts(line1, &tokens),
+        vec![(TokenKind::RustCString, "c\"a\\".to_string())]
+    );
+    assert_eq!(
+        state.rust_string,
+        Some(RustStringState::Quoted(RustStringType::CString))
+    );
+    let line2 = "\\\"b\"";
+    let (tokens, state) = rust.tokenize_line(line2, state);
+    assert_eq!(
+        token_texts(line2, &tokens),
+        vec![(TokenKind::RustCString, "\\\"b\"".to_string())]
+    );
+    assert_eq!(state, LexState::default());
+    let line3 = "code();";
+    let (tokens, state) = rust.tokenize_line(line3, state);
+    assert_eq!(
+        token_texts(line3, &tokens),
+        vec![
+            (TokenKind::Identifier, "code".to_string()),
+            (TokenKind::Operator, "(".to_string()),
+            (TokenKind::Operator, ")".to_string()),
             (TokenKind::Operator, ";".to_string()),
         ]
     );
@@ -594,4 +626,149 @@ fn rust_style_names_resolve() {
             "{kind:?}"
         );
     }
+}
+
+#[test]
+fn rust_string_and_character_escapes() {
+    let rust = lexer("rust");
+    for line in [
+        r#""\x41""#,
+        r#""\u{41}""#,
+        r#""\u{1F600}""#,
+        r#""\n""#,
+        r#""\\""#,
+    ] {
+        assert_eq!(
+            tokens_of(&rust, line),
+            vec![(TokenKind::RustString, line.to_string())],
+            "{line}"
+        );
+    }
+    for line in [r#"'\x41'"#, r#"'\u{41}'"#, r#"'\n'"#] {
+        assert_eq!(
+            tokens_of(&rust, line),
+            vec![(TokenKind::Char, line.to_string())],
+            "{line}"
+        );
+    }
+    assert_eq!(
+        tokens_of(&rust, r#"b'\x41'"#),
+        vec![(TokenKind::RustByteCharacter, r#"b'\x41'"#.to_string())]
+    );
+    // `\u` is not a byte-string escape: upstream ends the byte string at the
+    // backslash and tokenizes the rest of the line normally.
+    assert_eq!(
+        tokens_of(&rust, r#"b"\u{41}""#),
+        vec![
+            (TokenKind::RustByteString, r#"b"\"#.to_string()),
+            (TokenKind::Identifier, "u".to_string()),
+            (TokenKind::Operator, "{".to_string()),
+            (TokenKind::Number, "41".to_string()),
+            (TokenKind::Operator, "}".to_string()),
+            (TokenKind::RustString, "\"".to_string()),
+        ]
+    );
+    // A malformed `\x` escape ends the string at the offending character; the
+    // trailing quote opens (and immediately fails) a second string token.
+    assert_eq!(
+        tokens_of(&rust, r#""\x4""#),
+        vec![
+            (TokenKind::RustString, r#""\x4"#.to_string()),
+            (TokenKind::RustString, "\"".to_string()),
+        ]
+    );
+}
+
+#[test]
+fn rust_non_ascii_byte_literals_and_resumed_raw_strings() {
+    let rust = lexer("rust");
+    // A non-ASCII byte ends a byte string; the rest of the line is normal.
+    assert_eq!(
+        tokens_of(&rust, "b\"あ\""),
+        vec![
+            (TokenKind::RustByteString, "b\"".to_string()),
+            (TokenKind::Identifier, "あ".to_string()),
+            (TokenKind::RustString, "\"".to_string()),
+        ]
+    );
+
+    // A raw byte string that meets a non-ASCII byte on the same line ends
+    // early without carrying a line state, so the rest of the line (and the
+    // next line) is tokenized normally instead of being swallowed.
+    let line1 = "br#\"aaαα";
+    let (tokens, state) = rust.tokenize_line(line1, LexState::default());
+    assert_eq!(
+        token_texts(line1, &tokens),
+        vec![
+            (TokenKind::RustRawByteString, "br#\"aa".to_string()),
+            (TokenKind::Identifier, "αα".to_string()),
+        ]
+    );
+    assert_eq!(state, LexState::default());
+    let line2 = "ああ";
+    let (tokens, state) = rust.tokenize_line(line2, state);
+    assert_eq!(
+        token_texts(line2, &tokens),
+        vec![(TokenKind::Identifier, "ああ".to_string())]
+    );
+    assert_eq!(state, LexState::default());
+
+    // An ASCII raw byte string does resume across lines.
+    let line1 = "br#\"aa";
+    let (tokens, state) = rust.tokenize_line(line1, LexState::default());
+    assert_eq!(
+        token_texts(line1, &tokens),
+        vec![(TokenKind::RustRawByteString, "br#\"aa".to_string())]
+    );
+    assert_eq!(
+        state.rust_string,
+        Some(RustStringState::Raw {
+            hashes: 1,
+            kind: RustStringType::RawByteString,
+        })
+    );
+    let line2 = "bb\"#;";
+    let (tokens, state) = rust.tokenize_line(line2, state);
+    assert_eq!(
+        token_texts(line2, &tokens),
+        vec![
+            (TokenKind::RustRawByteString, "bb\"#".to_string()),
+            (TokenKind::Operator, ";".to_string()),
+        ]
+    );
+    assert_eq!(state, LexState::default());
+
+    // A raw C string resumes the same way.
+    let line1 = "cr#\"aa";
+    let (tokens, state) = rust.tokenize_line(line1, LexState::default());
+    assert_eq!(
+        token_texts(line1, &tokens),
+        vec![(TokenKind::RustRawCString, "cr#\"aa".to_string())]
+    );
+    assert_eq!(
+        state.rust_string,
+        Some(RustStringState::Raw {
+            hashes: 1,
+            kind: RustStringType::RawCString,
+        })
+    );
+    let line2 = "bb\"#";
+    let (tokens, state) = rust.tokenize_line(line2, state);
+    assert_eq!(
+        token_texts(line2, &tokens),
+        vec![(TokenKind::RustRawCString, "bb\"#".to_string())]
+    );
+    assert_eq!(state, LexState::default());
+
+    // The shebang rule is a per-line decision here (the line tokenizer has no
+    // document offset), so `#!` is a comment on every line, not just the first.
+    let line1 = "let x = 1;";
+    let (_, state) = rust.tokenize_line(line1, LexState::default());
+    let line2 = "#!/bin/sh";
+    let (tokens, state) = rust.tokenize_line(line2, state);
+    assert_eq!(
+        token_texts(line2, &tokens),
+        vec![(TokenKind::CommentLine, "#!/bin/sh".to_string())]
+    );
+    assert_eq!(state, LexState::default());
 }
